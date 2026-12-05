@@ -1,0 +1,123 @@
+async function scanWithGemini(apiKey, scanType) {
+        const model = scanType === 'deep' ? 'gemini-3.8-flash' : 'gemini-3.5-flash-lite';
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
+
+        const promptText = `You are a highly accurate Bangladeshi NID (National ID) and Birth Registration (জন্ম নিবন্ধন) data extractor for a Family Card survey.
+Extract all person records visible in the provided image(s). Mode: ${personMode === 'family' ? 'Multiple family members' : 'Single person'}.
+Pay special attention to extract BOTH Bengali and English names for the person, their father, and their mother whenever present anywhere on the document (especially on Birth Registration certificates or English/bilingual sections).
+
+Return ONLY a valid JSON array of objects with these exact keys:
+[
+  {
+    "name_bn": "Full Name in Bengali",
+    "name_en": "FULL NAME IN ENGLISH",
+    "father_bn": "Father's Name in Bengali",
+    "father_en": "FATHER'S FULL NAME IN ENGLISH",
+    "mother_bn": "Mother's Name in Bengali",
+    "mother_en": "MOTHER'S FULL NAME IN ENGLISH",
+    "dob": "DD/MM/YYYY",
+    "id_no": "10, 13, or 17 digit NID or Birth Registration Number in English digits"
+  }
+]
+Rules:
+1. Ensure zero spelling mistakes in Bengali conjuncts (যুক্তবর্ণ).
+2. If father's name or mother's name appears in English anywhere on the document, put it in "father_en" and "mother_en" in UPPERCASE. Do not leave them blank if an English name is visible for father or mother.
+3. Convert all dates strictly to DD/MM/YYYY format (e.g., 23/12/1999).
+4. Convert all NID/Birth Registration numbers to English digits (0-9) without spaces.
+5. If a field truly does not exist on the document, leave it as "". Return raw JSON only.`;
+
+        const parts = [{ text: promptText }];
+        for (let dataUrl of uploadedImages) {
+            const matches = dataUrl.match(/^data:([^;]+);base64,(.+)$/);
+            if (matches) {
+                parts.push({
+                    inline_data: {
+                        mime_type: matches[1],
+                        data: matches[2]
+                    }
+                });
+            }
+        }
+
+        const response = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                contents: [{ parts }],
+                generationConfig: {
+                    temperature: 0.1,
+                    responseMimeType: "application/json"
+                }
+            })
+        });
+
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) {
+            throw new Error(data.error?.message || `HTTP ${response.status}`);
+        }
+
+        const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text || '[]';
+        const jsonMatch = rawText.match(/\[[\s\S]*\]|\{[\s\S]*\}/);
+        const parsed = JSON.parse(jsonMatch ? jsonMatch[0] : rawText);
+        const list = Array.isArray(parsed) ? parsed : [parsed];
+
+        return list.map(item => ({
+            name_bn: item.name_bn || item.name || '',
+            name_en: item.name_en || item.english_name || '',
+            father_bn: item.father_bn || item.father_name_bn || '',
+            father_en: item.father_en || item.father_name_en || item.father || '',
+            mother_bn: item.mother_bn || item.mother_name_bn || '',
+            mother_en: item.mother_en || item.mother_name_en || item.mother || item.mather_en || '',
+            dob: item.dob || item.date_of_birth || '',
+            id_no: item.id_no || item.nid || item.birth_reg_no || ''
+        }));
+    }
+
+    async function scanWithTesseract() {
+        const results = [];
+        for (let img of uploadedImages) {
+            const { data: { text } } = await Tesseract.recognize(img, 'ben+eng');
+            results.push(parseRawOcrText(text));
+        }
+        return results;
+    }
+
+    function parseRawOcrText(text) {
+        const lines = text.split('\n').map(l => l.trim()).filter(Boolean);
+        const enText = convertBnToEnDigits(text);
+        const idMatch = enText.match(/\b\d{10}\b|\b\d{13}\b|\b\d{17}\b/);
+        const dobMatch = enText.match(/\b(\d{2})[\/\-\.](\d{2})[\/\-\.](\d{4})\b/);
+
+        let name_bn = '', name_en = '', father_bn = '', father_en = '', mother_bn = '', mother_en = '';
+        lines.forEach((line, idx) => {
+            if (line.includes('নাম') && !line.includes('পিতা') && !line.includes('মাতা')) {
+                name_bn = line.replace(/নাম[:\-\s]*/g, '').trim() || (lines[idx + 1] || '');
+            }
+            if (/^Name\b/i.test(line) && !name_en) {
+                name_en = line.replace(/^Name[:\-\s]*/i, '').trim() || (lines[idx + 1] || '');
+            }
+            if (line.includes('পিতা')) {
+                father_bn = line.replace(/পিতার নাম[:\-\s]*|পিতা[:\-\s]*/g, '').trim();
+            }
+            if (/Father/i.test(line)) {
+                father_en = line.replace(/Father'?s?\s*Name[:\-\s]*|Father[:\-\s]*/i, '').trim() || (lines[idx + 1] || '');
+            }
+            if (line.includes('মাতা')) {
+                mother_bn = line.replace(/মাতার নাম[:\-\s]*|মাতা[:\-\s]*/g, '').trim();
+            }
+            if (/Mother/i.test(line)) {
+                mother_en = line.replace(/Mother'?s?\s*Name[:\-\s]*|Mother[:\-\s]*/i, '').trim() || (lines[idx + 1] || '');
+            }
+        });
+
+        return {
+            name_bn,
+            name_en,
+            father_bn,
+            father_en,
+            mother_bn,
+            mother_en,
+            dob: dobMatch ? `${dobMatch[1]}/${dobMatch[2]}/${dobMatch[3]}` : '',
+            id_no: idMatch ? idMatch[0] : ''
+        };
+    }
